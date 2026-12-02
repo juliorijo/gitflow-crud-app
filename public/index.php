@@ -2,13 +2,83 @@
 declare(strict_types=1);
 
 require __DIR__ . '/../src/TaskStore.php';
+require __DIR__ . '/../src/Auth.php';
 session_start();
 $_SESSION['csrf'] ??= bin2hex(random_bytes(32));
-$directory = __DIR__ . '/../var';
-if (!is_dir($directory) && !mkdir($directory, 0770, true) && !is_dir($directory)) {
-    throw new RuntimeException('No se pudo crear el directorio de datos.');
+try {
+    $auth = new Auth(getenv('TASK_LOGIN_USER') ?: '', getenv('TASK_LOGIN_PASSWORD_HASH') ?: '');
+} catch (InvalidArgumentException $exception) {
+    http_response_code(503);
+    exit('Configuración de acceso inválida.');
 }
-$store = new TaskStore(new PDO('sqlite:' . $directory . '/tasks.sqlite'));
+
+$login = isset($_GET['login']);
+$logout = isset($_GET['logout']);
+if (($login || $logout) && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (!isset($_POST['csrf']) || !is_string($_POST['csrf']) || !hash_equals($_SESSION['csrf'], $_POST['csrf'])) {
+        http_response_code(403);
+        exit('La sesión del formulario ha caducado. Recarga la página e inténtalo de nuevo.');
+    }
+    if ($logout) {
+        $_SESSION = [];
+        if (ini_get('session.use_cookies')) {
+            $params = session_get_cookie_params();
+            setcookie(session_name(), '', time() - 42000, $params['path'], $params['domain'], $params['secure'], $params['httponly']);
+        }
+        session_destroy();
+        header('Location: /?login=1', true, 303);
+        exit;
+    }
+    $username = is_string($_POST['username'] ?? null) ? $_POST['username'] : '';
+    $password = is_string($_POST['password'] ?? null) ? $_POST['password'] : '';
+    if ($auth->verify($username, $password)) {
+        session_regenerate_id(true);
+        $_SESSION['authenticated'] = true;
+        $_SESSION['csrf'] = bin2hex(random_bytes(32));
+        header('Location: /', true, 303);
+        exit;
+    }
+    http_response_code(401);
+    $loginError = 'Usuario o contraseña incorrectos.';
+}
+if ($login) {
+    ?>
+    <!doctype html>
+    <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Iniciar sesión - Mis tareas</title><link rel="stylesheet" href="/style.css"></head>
+    <body><main><section class="panel">
+        <h1>Iniciar sesión</h1>
+        <?php if (isset($loginError)): ?><p class="error" role="alert"><?= htmlspecialchars($loginError, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?></p><?php endif; ?>
+        <form method="post">
+            <input type="hidden" name="csrf" value="<?= htmlspecialchars($_SESSION['csrf'], ENT_QUOTES, 'UTF-8') ?>">
+            <label for="username">Usuario</label>
+            <input id="username" name="username" required autocomplete="username">
+            <label for="password">Contraseña</label>
+            <input id="password" name="password" type="password" required autocomplete="current-password">
+            <button type="submit">Entrar</button>
+        </form>
+    </section></main></body></html>
+    <?php
+    exit;
+}
+if (empty($_SESSION['authenticated'])) {
+    header('Location: /?login=1', true, 303);
+    exit;
+}
+$directory = __DIR__ . '/../var';
+$databasePath = getenv('TASK_DB_PATH');
+if ($databasePath === false || $databasePath === '') {
+    if (!is_dir($directory) && !mkdir($directory, 0770, true) && !is_dir($directory)) {
+        throw new RuntimeException('No se pudo crear el directorio de datos.');
+    }
+    $databasePath = $directory . '/tasks.sqlite';
+}
+try {
+    $store = new TaskStore(new PDO('sqlite:' . $databasePath));
+} catch (PDOException $exception) {
+    error_log('No se pudo abrir la base de datos: ' . $exception->getMessage());
+    http_response_code(500);
+    exit('No se pudo abrir la base de datos.');
+}
 $error = '';
 $title = '';
 $description = '';
@@ -88,6 +158,10 @@ if ($editing && $error === '') {
         <p class="brand">Mis tareas</p>
         <h1>Haz espacio para lo importante.</h1>
         <p>Un lugar sencillo para organizar lo que sigue.</p>
+        <form method="post" action="/?logout=1">
+            <input type="hidden" name="csrf" value="<?= escape($_SESSION['csrf']) ?>">
+            <button type="submit">Cerrar sesión</button>
+        </form>
     </header>
     <?php if ($notice !== ''): ?><p class="notice" role="status"><?= escape($notice) ?></p><?php endif; ?>
     <?php if ($showDetail): ?>
